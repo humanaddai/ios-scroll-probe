@@ -51,6 +51,7 @@ class Session:
             "appium:noReset": True,
             "appium:newCommandTimeout": 900,
             "appium:wdaLaunchTimeout": 900000,
+            "appium:simulatorStartupTimeout": 900000,
             "appium:wdaConnectionTimeout": 900000,
             "appium:webviewConnectTimeout": 120000,
             "appium:waitForQuiescence": False,
@@ -152,11 +153,25 @@ def shot(path):
 def run_page(s, name, url):
     d = os.path.join(OUT, name)
     os.makedirs(d, exist_ok=True)
-    meta = {"name": name, "marks": [], "screenshots": []}
+    meta = {"name": name, "marks": []}
     video = os.path.join(d, "video.mp4")
     rec = subprocess.Popen(["xcrun", "simctl", "io", UDID, "recordVideo", "--codec", "h264", "--force", video],
-                           stdout=LOG, stderr=LOG)
-    time.sleep(2)
+                           stdout=LOG, stderr=subprocess.PIPE, text=True)
+    started = threading.Event()
+
+    def watch():
+        for line in rec.stderr:
+            if "Recording started" in line and not started.is_set():
+                meta["record_started"] = time.time()
+                started.set()
+            LOG.write(line)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    if not started.wait(120):
+        rec.kill()
+        raise RuntimeError("recording did not start")
+    time.sleep(1)
 
     def mark(label):
         meta["marks"].append([time.time(), label])
@@ -165,11 +180,7 @@ def run_page(s, name, url):
         s.web()
         mark("navigate")
         s.js("var u = arguments[0]; setTimeout(function(){ window.location.href = u; }, 0); return 1;", url)
-        t0 = time.time()
-        time.sleep(0.6)
-        shot(os.path.join(d, "top.png"))
-        meta["top_shot_after_s"] = round(time.time() - t0, 2)
-        time.sleep(max(0, 6 - (time.time() - t0)))
+        time.sleep(6)
         s.web()
         meta["page"] = s.js("return {href: location.href, title: document.title, ready: document.readyState,"
                             " height: document.documentElement.scrollHeight, inner: [innerWidth, innerHeight],"
@@ -186,12 +197,9 @@ def run_page(s, name, url):
         x = int(rect["width"] * 0.5)
         low = int(rect["height"] * 0.80)  # finger start for upward swipes, above the toolbar
 
-        for i in range(8):
-            mark("swipe%d" % (i + 1))
-            s.gestures(x, [(low, low - 420, 280, 0)])
-            time.sleep(0.55)
-            time.sleep(0.7)  # settle, then picture
-            shot(os.path.join(d, "swipe%d.png" % (i + 1)))
+        mark("swipes")
+        # One chain, so the 550 ms pauses are exact. Pictures are cut from the video afterwards.
+        s.gestures(x, [(low, low - 420, 280, 550)] * 8)
 
         mark("flicks")
         s.gestures(x, [(low, low - 500, 90, 350)] * 4)
@@ -223,7 +231,6 @@ def run_page(s, name, url):
         meta["ended"] = reason
         time.sleep(1.5)
         mark("end")
-        shot(os.path.join(d, "end.png"))
         s.web()
         meta["final_state"] = s.js(STATE)
         data = s.js("return JSON.stringify(window.__probe || null);")
@@ -232,9 +239,10 @@ def run_page(s, name, url):
     finally:
         rec.send_signal(signal.SIGINT)
         try:
-            rec.wait(60)
+            rec.wait(120)
         except subprocess.TimeoutExpired:
             rec.kill()
+        watcher.join(10)
         with open(os.path.join(d, "meta.json"), "w") as f:
             json.dump(meta, f, indent=1)
 
