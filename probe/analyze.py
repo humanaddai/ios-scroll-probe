@@ -10,11 +10,64 @@ def pct(vals, p):
     return s[min(len(s) - 1, int(round(p * (len(s) - 1))))]
 
 
-def num(text):
-    try:
-        return float(str(text).split(",")[0])
-    except ValueError:
-        return None
+def picture(log, act):
+    """How the animated elements moved compared with the scroll position."""
+    mode = log.get("mode")
+    res = {"mode": mode, "elements": log.get("count"), "timelines_supported": log.get("timelines")}
+    if mode not in ("ly", "ob"):
+        return res
+    # Smallest change that counts, per value: scale, x px, y px (or relative top px).
+    tol = [0.002, 1.0, 1.0] if mode == "ly" else [1.0]
+    names = ["m11", "m41", "m42"] if mode == "ly" else ["rel_top"]
+    frames = [(r[0], r[1], r[2], {x[0]: x[1:] for x in r[5]}) for r in act]
+
+    # Usual movement per scrolled pixel for each element and value.
+    rates = {}
+    for a, b in zip(frames, frames[1:]):
+        ds = abs(b[1] - a[1])
+        if ds > 3:
+            for k in set(a[3]) & set(b[3]):
+                for j in range(len(tol)):
+                    rates.setdefault((k, j), []).append(abs(b[3][k][j] - a[3][k][j]) / ds)
+    usual = {k: pct(v, .95) for k, v in rates.items()}
+
+    still_since = frames[0][0]
+    late, late_max, jumps, inner_changes, inner_moves = 0, 0.0, [], 0, []
+    for a, b in zip(frames, frames[1:]):
+        ds = abs(b[1] - a[1])
+        if ds > 0.5:
+            still_since = b[0]
+        inner = abs(b[2] - a[2]) > 0.5
+        inner_changes += inner
+        changed, worst = 0.0, None
+        for k in set(a[3]) & set(b[3]):
+            for j in range(len(tol)):
+                dv = abs(b[3][k][j] - a[3][k][j])
+                if dv <= tol[j]:
+                    continue
+                if j or mode == "ob":
+                    changed = max(changed, dv)
+                else:
+                    changed = max(changed, tol[j])
+                allowed = 3 * usual.get((k, j), 0) * ds + (0.02 if names[j] == "m11" else 8)
+                if dv > allowed and (worst is None or dv / allowed > worst[0]):
+                    worst = (dv / allowed, k, names[j], round(dv, 3))
+        if changed and ds <= 0.5 and b[0] - still_since > 60:
+            late += 1
+            late_max = max(late_max, changed)
+        if worst:
+            jumps.append({"scrollY": round(b[1]), "scroll_step": round(ds, 1), "element": worst[1],
+                          "value": worst[2], "change": worst[3], "frame_ms": round(b[0] - a[0]),
+                          "with_inner_change": bool(inner)})
+        if inner and changed and ds <= 0.5:
+            inner_moves.append([round(b[1]), round(a[2]), round(b[2]), round(changed, 1)])
+    res["changes_after_scroll_stopped"] = {"frames": late, "max_px": round(late_max, 1)}
+    res["jumps"] = {"count": len(jumps), "with_inner_change": sum(j["with_inner_change"] for j in jumps),
+                    "first": jumps[:6]}
+    res["inner_height"] = {"changes": inner_changes, "moved_picture_with_scroll_still": len(inner_moves),
+                           "first": inner_moves[:5]}
+    res["visible_elements_seen"] = len({k for f in frames for k in f[3]})
+    return res
 
 
 def analyse(folder):
@@ -24,8 +77,8 @@ def analyse(folder):
     starts = [t for t in touches if t[0] == "touchstart"]
     ends = [t for t in touches if t[0] != "touchstart"]
     out = {"ended": meta.get("ended"), "extra_swipes": meta.get("extra_swipes"),
-           "page_height": meta["page"]["height"], "canvases": meta["page"]["canvases"],
-           "errors": len(log["errors"]), "error_text": [e[1] for e in log["errors"]][:5],
+           "page_height": meta["page"]["height"],
+           "timelines_supported": log.get("timelines"), "errors": len(log["errors"]), "error_text": [e[1] for e in log["errors"]][:5],
            "layout_shift_supported": log["shiftSupported"], "layout_shifts": len(log["shifts"]),
            "touches": len(starts), "frames": len(rows)}
     if not starts:
@@ -73,20 +126,7 @@ def analyse(folder):
     steps = [abs(b[1] - a[1]) for a, b in zip(act, act[1:])]
     out["max_scroll_step_px"] = round(max(steps)) if steps else 0
 
-    ats = [(r[0], num(r[5]), r[1]) for r in act if r[5] != ""]
-    ats = [a for a in ats if a[1] is not None]
-    if len(ats) > 2:
-        d = [abs(b[1] - a[1]) for a, b in zip(ats, ats[1:])]
-        nz = [x for x in d if x > 0]
-        med = statistics.median(nz) if nz else 0
-        # A jump is a change far bigger than usual while the page itself barely moved that frame.
-        odd = [[round(b[0]), a[1], b[1], round(abs(b[2] - a[2]))] for a, b in zip(ats, ats[1:])
-               if med and abs(b[1] - a[1]) > 8 * med and b[0] - a[0] < 25]
-        out["canvas_at"] = {"min": min(a[1] for a in ats), "max": max(a[1] for a in ats),
-                            "median_step": round(med, 4), "max_step": round(max(d), 4),
-                            "jumps": len(odd), "first_jumps": odd[:5]}
-    else:
-        out["canvas_at"] = None
+    out.update(picture(log, act))
     return out
 
 

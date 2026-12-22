@@ -54,6 +54,7 @@ class Session:
             "appium:simulatorStartupTimeout": 900000,
             "appium:wdaConnectionTimeout": 900000,
             "appium:webviewConnectTimeout": 120000,
+            "appium:showSafariConsoleLog": True,
             "appium:waitForQuiescence": False,
             "appium:safariInitialUrl": "http://127.0.0.1:%d/blank.html" % CONTROL_PORT,
         }
@@ -120,7 +121,11 @@ try {
     }).observe({type: 'layout-shift', buffered: true});
   }
 } catch (e) {}
-var list = [], listedAt = -1e9;
+P.timelines = !!(window.CSS && CSS.supports('animation-timeline: view()'));
+var ly = document.querySelectorAll('.ly'), ob = document.querySelectorAll('.ob');
+P.mode = ly.length ? 'ly' : (ob.length ? 'ob' : 'none');
+var els = P.mode === 'ly' ? ly : (P.mode === 'ob' ? ob : []);
+P.count = els.length;
 function shown(c) {
   var r = c.getBoundingClientRect();
   if (r.width < 2 || r.height < 2 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) return false;
@@ -128,13 +133,31 @@ function shown(c) {
   var s = getComputedStyle(c);
   return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
 }
-function tick() {
-  var now = performance.now();
-  if (now - listedAt > 1000) { list = document.querySelectorAll('canvas'); listedAt = now; }
-  var at = '';
-  for (var i = 0; i < list.length; i++) { if (shown(list[i])) { at = list[i].dataset.at || ''; break; } }
+function items() {
+  var out = [];
+  for (var i = 0; i < els.length; i++) {
+    var e = els[i];
+    if (!shown(e)) continue;
+    if (P.mode === 'ly') {
+      var t = getComputedStyle(e).transform;
+      var m = new DOMMatrixReadOnly(t === 'none' ? undefined : t);
+      out.push([i, m.m11, m.m41, m.m42]);
+    } else {
+      var a = e.parentElement && e.parentElement.closest('[data-anchor]');
+      if (a) out.push([i, e.getBoundingClientRect().top - a.getBoundingClientRect().top]);
+    }
+  }
+  return out;
+}
+// Sample after the frame has rendered, so the page's own frame callbacks have already run.
+var ch = new MessageChannel(), stamp = 0;
+ch.port1.onmessage = function () {
   var v = window.visualViewport;
-  P.rows.push([now, window.scrollY, window.innerHeight, v ? v.height : null, v ? v.offsetTop : null, at]);
+  P.rows.push([stamp, window.scrollY, window.innerHeight, v ? v.height : null, v ? v.offsetTop : null, items()]);
+};
+function tick() {
+  stamp = performance.now();
+  ch.port2.postMessage(0);
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);
