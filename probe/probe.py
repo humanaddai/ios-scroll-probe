@@ -61,6 +61,7 @@ class Session:
         v = req("POST", "/session", {"capabilities": {"alwaysMatch": caps}})
         self.id = v["sessionId"]
         self.caps = v["capabilities"]
+        self.one_call = False
         self.base = "/session/" + self.id
         self.post("/appium/settings", {"settings": {"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0}})
 
@@ -86,19 +87,33 @@ class Session:
         return self.post("/execute/sync", {"script": script, "args": list(args)})
 
     def gestures(self, x, swipes):
-        """swipes: list of (y_from, y_to, move_ms, pause_after_ms)."""
-        acts = []
-        for y0, y1, ms, pause in swipes:
+        """swipes: list of (y_from, y_to, move_ms, pause_after_ms).
+
+        With one_call each swipe is its own finger path, offset in time, so the pauses are exact.
+        (Several down/up pairs on one path get merged into overlapping touches, so never do that.)
+        Otherwise each swipe is its own request and the pause is at least pause_after_ms.
+        """
+        def path(i, delay, y0, y1, ms):
+            acts = [{"type": "pause", "duration": delay}] if delay else []
             acts += [
                 {"type": "pointerMove", "duration": 0, "x": x, "y": y0, "origin": "viewport"},
                 {"type": "pointerDown", "button": 0},
                 {"type": "pointerMove", "duration": ms, "x": x, "y": y1, "origin": "viewport"},
                 {"type": "pointerUp", "button": 0},
             ]
-            if pause:
-                acts.append({"type": "pause", "duration": pause})
-        self.post("/actions", {"actions": [{"type": "pointer", "id": "finger1",
-                                            "parameters": {"pointerType": "touch"}, "actions": acts}]})
+            return {"type": "pointer", "id": "finger%d" % i, "parameters": {"pointerType": "touch"}, "actions": acts}
+
+        if self.one_call and len(swipes) > 1:
+            paths, t = [], 0
+            for i, (y0, y1, ms, pause) in enumerate(swipes):
+                paths.append(path(i + 1, t, y0, y1, ms))
+                t += ms + pause
+            self.post("/actions", {"actions": paths})
+            time.sleep(swipes[-1][3] / 1000)
+        else:
+            for y0, y1, ms, pause in swipes:
+                self.post("/actions", {"actions": [path(1, 0, y0, y1, ms)]})
+                time.sleep(pause / 1000)
 
 
 LOGGER = r"""
@@ -270,6 +285,37 @@ def run_page(s, name, url):
             json.dump(meta, f, indent=1)
 
 
+def clean_touches(touches, expected):
+    kinds = [t[0] for t in touches]
+    return kinds == ["touchstart", "touchend"] * expected
+
+
+def check_one_call(s, control):
+    """Try three swipes in one request; keep that method only if the page saw three separate touches."""
+    s.web()
+    s.js("var u = arguments[0]; setTimeout(function(){ window.location.href = u; }, 0); return 1;", control + "?t=1")
+    time.sleep(6)
+    s.web()
+    s.js(LOGGER)
+    s.native()
+    rect = s.get("/window/rect")
+    x, low = int(rect["width"] * 0.5), int(rect["height"] * 0.80)
+    s.one_call = True
+    try:
+        s.gestures(x, [(low, low - 420, 280, 550)] * 3)
+        time.sleep(2)
+        s.web()
+        touches = json.loads(s.js("return JSON.stringify(window.__probe.touches);"))
+        ok = clean_touches(touches, 3) and all(touches[i][3] < touches[i - 1][3] - 300 for i in (1, 3, 5))
+    except Exception:
+        LOG.write(traceback.format_exc())
+        touches, ok = [], False
+    LOG.write("one-call touches: %s\n" % json.dumps(touches))
+    s.one_call = ok
+    s.web()
+    return ok
+
+
 def serve_control():
     site = os.path.join(os.path.dirname(os.path.abspath(__file__)), "control")
 
@@ -300,6 +346,10 @@ def main():
         return 1
     info = {"device": os.environ.get("SIM_NAME"), "runtime": os.environ.get("SIM_RUNTIME"),
             "host": platform.platform(), "capabilities": s.caps}
+    with open(os.path.join(OUT, "info.json"), "w") as f:
+        json.dump(info, f, indent=1)
+    info["one_call_swipes"] = check_one_call(s, control)
+    say("swipes sent in one request: %s" % info["one_call_swipes"])
     with open(os.path.join(OUT, "info.json"), "w") as f:
         json.dump(info, f, indent=1)
     failed = 0

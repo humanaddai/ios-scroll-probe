@@ -84,6 +84,11 @@ def analyse(folder):
     if not starts:
         return out
     first, last = starts[0][1], ends[-1][1] + 1500
+    kinds = [t[0] for t in touches]
+    out["touches_clean"] = kinds == ["touchstart", "touchend"] * len(starts)
+    gaps = [touches[i + 1][1] - touches[i][1] for i in range(1, len(touches) - 1, 2)][:7]
+    if gaps and out["touches_clean"]:
+        out["pause_between_first_8_swipes_ms"] = round(statistics.median(gaps))
     act = [r for r in rows if first <= r[0] <= last]
 
     # Frames while the page is actually moving, and over the whole gesture window.
