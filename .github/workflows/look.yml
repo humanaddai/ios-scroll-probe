@@ -1,0 +1,110 @@
+name: look
+run-name: probe ${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: label for finding the run
+        required: false
+        default: manual
+      runner:
+        description: standard runner label
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mask page addresses
+        env:
+          URLS: ${{ secrets.URLS }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.parse
+          for u in json.loads(os.environ["URLS"]):
+              print("::add-mask::" + u["url"])
+              print("::add-mask::" + urllib.parse.urlsplit(u["url"]).netloc)
+          PY
+
+      - name: Use the newest Xcode
+        if: inputs.runner == 'macos-26'
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -n 1)
+          sudo xcode-select -s "$X"
+          xcodebuild -version
+
+      - name: Boot simulator
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          def sh(*a): return subprocess.check_output(a, text=True).strip()
+          ver = lambda s: tuple(int(x) for x in s.split("."))
+          sdk = ver(sh("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"))
+          rts = json.loads(sh("xcrun", "simctl", "list", "runtimes", "available", "-j"))["runtimes"]
+          rts = [r for r in rts if r.get("platform") == "iOS" or r["name"].startswith("iOS")]
+          usable = [r for r in rts if ver(r["version"])[:2] <= sdk[:2]] or rts
+          rt = max(usable, key=lambda r: ver(r["version"]))
+          devs = json.loads(sh("xcrun", "simctl", "list", "devices", "available", "-j"))["devices"].get(rt["identifier"], [])
+          dev = next((d for d in devs if d["name"] == "iPhone 16"), None)
+          if not dev:
+              p = subprocess.run(["xcrun", "simctl", "create", "iPhone 16",
+                                  "com.apple.CoreSimulator.SimDeviceType.iPhone-16", rt["identifier"]],
+                                 capture_output=True, text=True)
+              if p.returncode == 0:
+                  dev = {"udid": p.stdout.strip(), "name": "iPhone 16"}
+          for want in ("iPhone 16", "iPhone 16 Pro", "iPhone 15", "iPhone 17", "iPhone 17 Pro"):
+              if dev: break
+              dev = next((d for d in devs if d["name"] == want), None)
+          if not dev:
+              dev = next(d for d in devs if d["name"].startswith("iPhone"))
+          subprocess.run(["xcrun", "simctl", "boot", dev["udid"]])
+          subprocess.check_call(["xcrun", "simctl", "bootstatus", dev["udid"], "-b"])
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("UDID=%s\nSIM_NAME=%s\nSIM_RUNTIME=%s\n" % (dev["udid"], dev["name"], rt["name"]))
+          print("device:", dev["name"], "|", rt["name"], "| sdk", sdk)
+          PY
+
+      - name: Install Appium
+        run: |
+          npm install -g appium@2 > /dev/null
+          appium driver install xcuitest@9 2>&1 | tail -n 3
+
+      - name: Start Appium
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          nohup appium --address 127.0.0.1 --port 4723 --log "$RUNNER_TEMP/out/appium.log" --log-no-colors > /dev/null 2>&1 &
+          for i in $(seq 1 90); do
+            curl -sf http://127.0.0.1:4723/status > /dev/null && exit 0
+            sleep 2
+          done
+          echo "appium did not start"; exit 1
+
+      - name: Probe pages
+        env:
+          URLS: ${{ secrets.URLS }}
+        run: python3 probe/look.py "$RUNNER_TEMP/out" "$UDID"
+
+      - name: Encrypt results
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          test -n "$ARTIFACT_KEY"
+          cd "$RUNNER_TEMP/out"
+          zip -qr "$RUNNER_TEMP/results.zip" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt \
+            -in "$RUNNER_TEMP/results.zip" -out "$RUNNER_TEMP/results.enc" -pass env:ARTIFACT_KEY
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: ${{ runner.temp }}/results.enc
+          retention-days: 3
